@@ -248,4 +248,17 @@ class WebAppInterfaceSecurityTest {
         assertEquals(ErrorCodes.INVALID_PARAMS, errors.single().first)
         assertTrue(errors.single().second.contains("Invalid ipfs_personalSign parameters"))
     }
+
+    @Test
+    fun postMessage_oversizedPayload_droppedWithoutParsingError() {
+        val swtc = mockk<ISwtcMiddleware>(relaxed = true)
+        val (iface, errors) = interfaceWithErrorCapture(swtc = swtc)
+        val pad = "a".repeat(13 * 1024 * 1024)
+        val oversized =
+            "{\"name\":\"swtc_requestAccounts\",\"network\":\"swtc\",\"id\":\"7\",\"pad\":\"$pad\"}"
+        iface.postMessage(oversized)
+        awaitIoHandler()
+        assertTrue(errors.isEmpty())
+        coVerify(exactly = 0) { swtc.requestAccounts(any()) }
+    }
 }

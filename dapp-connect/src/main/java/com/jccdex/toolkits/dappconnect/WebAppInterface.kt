@@ -93,6 +93,9 @@ open class WebAppInterface(
 
         /** Per-origin request budget (M-D6 DoS guard). */
         private const val RATE_LIMIT_PER_SEC = 60
+
+        /** Upper bound on postMessage JSON length before JSONObject allocation (covers 8 MiB share base64 + JSON envelope). */
+        private const val MAX_POST_MESSAGE_CHARS = 12 * 1024 * 1024
     }
 
     private var dappOrigin: String = ""
@@ -172,6 +175,10 @@ open class WebAppInterface(
      */
     @JavascriptInterface
     open fun postMessage(json: String) {
+        if (json.length > MAX_POST_MESSAGE_CHARS) {
+            Log.w(TAG, "postMessage rejected: payload too large (${json.length} chars)")
+            return
+        }
         val origin = getOrigin()
         if (origin.isBlank()) {
             Log.w(TAG, "postMessage rejected: blank origin (host must setOrigin)")
