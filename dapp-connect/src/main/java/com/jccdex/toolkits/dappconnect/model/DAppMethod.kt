@@ -49,6 +49,10 @@ enum class DAppMethod {
     DID_VERIFYCREDENTIAL,
     DID_GENERATEDIDDOC,
 
+    // CCDAO host capabilities (image share / save to album)
+    CCDAO_SHAREIMAGE,
+    CCDAO_SAVEIMAGE,
+
     // Common
     WEB3_CLIENTVERSION,
 
@@ -103,6 +107,10 @@ enum class DAppMethod {
                 "did_generateVC" -> DID_GENERATEVC
                 "did_verifyCredential" -> DID_VERIFYCREDENTIAL
                 "did_generateDidDoc" -> DID_GENERATEDIDDOC
+
+                // CCDAO host capabilities
+                "ccdao_shareImage" -> CCDAO_SHAREIMAGE
+                "ccdao_saveImage" -> CCDAO_SAVEIMAGE
 
                 // Common
                 "web3_clientVersion" -> WEB3_CLIENTVERSION

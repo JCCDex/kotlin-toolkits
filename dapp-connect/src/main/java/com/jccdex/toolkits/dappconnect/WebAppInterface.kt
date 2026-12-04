@@ -10,6 +10,11 @@ import com.jccdex.toolkits.core.text.notBlankOrNull
 import com.jccdex.toolkits.dappconnect.middleware.IEthMiddleware
 import com.jccdex.toolkits.dappconnect.middleware.ISwtcMiddleware
 import com.jccdex.toolkits.dappconnect.model.DAppMethod
+import com.jccdex.toolkits.dappconnect.model.ShareChannel
+import com.jccdex.toolkits.dappconnect.model.ShareErrorCodes
+import com.jccdex.toolkits.dappconnect.model.ShareException
+import com.jccdex.toolkits.dappconnect.model.ShareImagePayload
+import com.jccdex.toolkits.dappconnect.model.ShareTitle
 import com.jccdex.toolkits.dappconnect.model.SignTransactionResult
 import com.jccdex.toolkits.dappconnect.model.UnauthorizedException
 import com.jccdex.toolkits.dappconnect.model.UserRejectedException
@@ -17,6 +22,7 @@ import com.jccdex.toolkits.dappconnect.provider.AccountProvider
 import com.jccdex.toolkits.dappconnect.provider.ChainProvider
 import com.jccdex.toolkits.dappconnect.provider.NftProvider
 import com.jccdex.toolkits.dappconnect.provider.SecretProvider
+import com.jccdex.toolkits.dappconnect.provider.ShareProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +30,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Parsed fields of a valid [WebAppInterface.postMessage] request (M-D2 guard result). */
 private data class PostMessageRequest(
@@ -91,6 +98,7 @@ open class WebAppInterface(
     private var dappOrigin: String = ""
     private var chainProvider: ChainProvider? = null
     private val requestRateLimiter = TokenBucketRateLimiter(RATE_LIMIT_PER_SEC)
+    private val shareBusy = AtomicBoolean(false)
 
     /**
      * Set the DApp origin for security checks.
@@ -134,6 +142,16 @@ open class WebAppInterface(
      */
     fun setOnAccountSwitched(callback: (String) -> Unit) {
         this.onAccountSwitched = callback
+    }
+
+    private var shareProvider: ShareProvider? = null
+
+    /**
+     * Host capability for `ccdao_shareImage` / `ccdao_saveImage`. When unset both methods answer
+     * with `NOT_CONFIGURED` (32010) so the DApp can show an explicit message.
+     */
+    fun setShareProvider(provider: ShareProvider?) {
+        this.shareProvider = provider
     }
 
     private var didCredentialConfirmCallback: (suspend (String) -> Boolean)? = null
@@ -478,6 +496,26 @@ open class WebAppInterface(
                     sendInvalidParams(network, nonce, "Invalid did_generateDidDoc parameters")
                 } else {
                     handleDidGenerateDidDoc(network, nonce, payload)
+                }
+            }
+
+            DAppMethod.CCDAO_SHAREIMAGE -> {
+                val params = requireParamsArray(obj, network, nonce) ?: return
+                val shareParams = params.paramObject(0)
+                if (shareParams != null) {
+                    handleCcdaoShareImage(network, nonce, shareParams)
+                } else {
+                    sendInvalidParams(network, nonce, "Invalid ccdao_shareImage parameters")
+                }
+            }
+
+            DAppMethod.CCDAO_SAVEIMAGE -> {
+                val params = requireParamsArray(obj, network, nonce) ?: return
+                val saveParams = params.paramObject(0)
+                if (saveParams != null) {
+                    handleCcdaoSaveImage(network, nonce, saveParams)
+                } else {
+                    sendInvalidParams(network, nonce, "Invalid ccdao_saveImage parameters")
                 }
             }
 
@@ -1210,6 +1248,62 @@ open class WebAppInterface(
             }
         }
     }
+
+    private fun handleCcdaoShareImage(
+        network: String,
+        nonce: String,
+        params: JSONObject
+    ) = launchShareTask(network, nonce, "Failed to share image", "ccdao_shareImage failed") {
+        val channel =
+            ShareChannel.fromWire(params.stringOrNull("channel"))
+                ?: throw ShareException.invalidParams("Unsupported share channel")
+        val image = ShareImagePayload.decode(params.stringOrNull("image").orEmpty())
+        val title = ShareTitle.normalize(params.stringOrNull("title"))
+        requireShareProvider().shareImage(channel, image, title, getOrigin())
+    }
+
+    private fun handleCcdaoSaveImage(
+        network: String,
+        nonce: String,
+        params: JSONObject
+    ) = launchShareTask(network, nonce, "Failed to save image", "ccdao_saveImage failed") {
+        val image = ShareImagePayload.decode(params.stringOrNull("image").orEmpty())
+        requireShareProvider().saveImage(image, getOrigin())
+    }
+
+    /**
+     * Runs one share / save request off the main thread. Only one runs at a time per interface: a page can
+     * otherwise stack 8 MiB decodes, share sheets and silent album writes (the budget is [RATE_LIMIT_PER_SEC]).
+     */
+    private fun launchShareTask(
+        network: String,
+        nonce: String,
+        failureMessage: String,
+        logTag: String,
+        block: suspend () -> Unit
+    ) {
+        if (!shareBusy.compareAndSet(false, true)) {
+            sendErrorResponseWithCode(network, nonce, ShareErrorCodes.FAILED, "Another share or save is in progress")
+            return
+        }
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                block()
+                sendSuccessResponse(network, nonce, JSONObject().put("ok", true))
+            } catch (e: Throwable) {
+                dispatchRpcFailure(network, nonce, e, failureMessage, logTag)
+            } finally {
+                shareBusy.set(false)
+            }
+        }
+    }
+
+    /** Strict string read: JSONObject.optString would coerce numbers / booleans into strings. */
+    private fun JSONObject.stringOrNull(key: String): String? = opt(key) as? String
+
+    private fun requireShareProvider(): ShareProvider =
+        shareProvider
+            ?: throw ShareException.notConfigured("Image sharing is not configured on this host")
 
     /** Best-effort error for rejected [postMessage] calls so JS requestQueue does not hang (C-03). */
     private fun rejectPostMessage(

@@ -22,6 +22,7 @@ import com.jccdex.toolkits.dappconnect.provider.AccountProvider
 import com.jccdex.toolkits.dappconnect.provider.CachingSecretProvider
 import com.jccdex.toolkits.dappconnect.provider.ChainProvider
 import com.jccdex.toolkits.dappconnect.provider.NftProvider
+import com.jccdex.toolkits.dappconnect.provider.ShareProvider
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -80,7 +81,12 @@ class DappWebViewHostConfig(
      * H-DID1:`did_issueCredential` 的宿主确认回调(展示确认 UI 后返回是否放行)。
      * null = 不设置 → SDK fail-closed 拒绝签发(与 `WebAppInterface.setDidCredentialConfirm` 一致)。
      */
-    val didCredentialConfirm: (suspend (String) -> Boolean)? = null
+    val didCredentialConfirm: (suspend (String) -> Boolean)? = null,
+    /**
+     * `ccdao_shareImage` / `ccdao_saveImage` 的宿主能力(微信/QQ 分享、保存相册)。
+     * null = 不设置 → 这两个方法返回 NOT_CONFIGURED(32010)。
+     */
+    val shareProvider: ShareProvider? = null
 )
 
 /**
@@ -139,6 +145,7 @@ class DappWebViewHost(
                 config.chainProvider?.let { appInterface.setChainProvider(it) }
                 // H-DID1:未提供确认回调时保持 SDK fail-closed 语义(拒绝签发)。
                 appInterface.setDidCredentialConfirm(config.didCredentialConfirm)
+                appInterface.setShareProvider(config.shareProvider)
                 webView.addJavascriptInterface(appInterface, JS_INTERFACE_NAME)
             }
 

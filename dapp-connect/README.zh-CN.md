@@ -119,6 +119,19 @@ if (!DAppConnectSdk.isSafeUrl(url)) {
 
 `signCredentialForDApp` 只校验 VC 结构；**用户确认须由宿主 UI 完成**后再调用（M-15）。
 
+### 2.6 图片分享 / 保存相册（`ccdao_shareImage` / `ccdao_saveImage`）
+
+DApp 可经桥调用宿主的分享与保存相册能力；SDK 只负责协议、参数校验与错误码，平台能力（相册、微信/QQ）由宿主实现 `ShareProvider` 并经 `DappWebViewHostConfig.shareProvider`（或 `WebAppInterface.setShareProvider`）注入。
+
+| 方法 | 参数 | 结果 |
+| --- | --- | --- |
+| `ccdao_shareImage` | `[{ channel: "wechat" \| "qq", image: base64 或 dataURL, title?: string }]` | `{ ok: true }` |
+| `ccdao_saveImage` | `[{ image: base64 或 dataURL }]` | `{ ok: true }` |
+
+- `image` 仅接受 PNG / JPEG，解码后 ≤ 8 MiB，`title` 按 Unicode 码点截断到 64 字符；`channel` / `image` / `title` 必须是 JSON 字符串（不做类型转换）。参数校验先于宿主配置检查：参数非法回 `-32602`，其后才判断是否 `32010`。
+- 错误码：`-32602` 参数非法；`32010` 宿主未配置（未注入 `ShareProvider`）；`32011` 目标 App 未安装；`32012` 相册权限被拒；`32013` 其他失败；`4001` 用户取消。宿主实现用 `ShareException.notConfigured / appNotInstalled / permissionDenied / failed` 抛出即可映射。
+- 未注入 `ShareProvider` 时两个方法一律回 `32010`，不会造假成功。
+
 ## 3. Provider JS 注入
 
 SDK 内置 `ccdao-eip1193-provider.js`，实现：

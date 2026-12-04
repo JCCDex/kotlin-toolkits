@@ -2,6 +2,7 @@ package com.jccdex.toolkits.dappconnect.provider
 
 import com.jccdex.toolkits.core.model.ChainType
 import com.jccdex.toolkits.core.model.WalletAccount
+import com.jccdex.toolkits.dappconnect.model.ShareChannel
 import kotlinx.coroutines.flow.Flow
 import org.json.JSONArray
 import org.json.JSONObject
@@ -119,4 +120,28 @@ interface NftProvider {
     ): EvmNftResult
 
     suspend fun getSwtcNfts(address: String): SwtcNftResult
+}
+
+// ── Image share / save (optional, host capability) ──
+
+/**
+ * Host capability behind `ccdao_shareImage` / `ccdao_saveImage`.
+ *
+ * Implementations receive already validated PNG/JPEG bytes and must throw
+ * [com.jccdex.toolkits.dappconnect.model.ShareException] (or
+ * [com.jccdex.toolkits.dappconnect.model.UserRejectedException] when the user cancels) so the
+ * DApp gets a stable error code. [origin] is the normalized DApp origin so hosts can allowlist.
+ */
+interface ShareProvider {
+    suspend fun shareImage(
+        channel: ShareChannel,
+        image: ByteArray,
+        title: String?,
+        origin: String
+    )
+
+    suspend fun saveImage(
+        image: ByteArray,
+        origin: String
+    )
 }
