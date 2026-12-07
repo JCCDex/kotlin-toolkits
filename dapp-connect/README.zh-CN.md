@@ -128,9 +128,11 @@ DApp 可经桥调用宿主的分享与保存相册能力；SDK 只负责协议�
 | `ccdao_shareImage` | `[{ channel: "wechat" \| "qq", image: base64 或 dataURL, title?: string }]` | `{ ok: true }` |
 | `ccdao_saveImage` | `[{ image: base64 或 dataURL }]` | `{ ok: true }` |
 
-- `image` 仅接受 PNG / JPEG，解码后 ≤ 8 MiB，`title` 按 Unicode 码点截断到 64 字符；`channel` / `image` / `title` 必须是 JSON 字符串（不做类型转换）。参数校验先于宿主配置检查：参数非法回 `-32602`，其后才判断是否 `32010`。
-- 错误码：`-32602` 参数非法；`32010` 宿主未配置（未注入 `ShareProvider`）；`32011` 目标 App 未安装；`32012` 相册权限被拒；`32013` 其他失败；`4001` 用户取消。宿主实现用 `ShareException.notConfigured / appNotInstalled / permissionDenied / failed` 抛出即可映射。
+- `image` 仅接受 PNG / JPEG；**标准带 padding 的 base64**（或 `data:image/(png|jpeg);base64,` URL）；解码后 ≤ 8 MiB；SDK 在完整位图解码前按 PNG IHDR / JPEG SOF 校验单边 ≤ 8192 px 且宽×高 ≤ 32M px。`title` 按 Unicode 码点截断到 64 字符；`channel` / `image` / `title` 必须是 JSON 字符串（不做类型转换）。参数校验先于宿主配置检查：参数非法回 `-32602`，其后才判断是否 `32010`。
+- 错误码：`-32602` 参数非法；`-32600` 整包 `postMessage` 过大；`32010` 宿主未配置（未注入 `ShareProvider`）；`32011` 目标 App 未安装；`32012` 相册权限被拒；`32013` 其他失败（含宿主分享超时）；`4001` 用户取消。宿主实现用 `ShareException.notConfigured / appNotInstalled / permissionDenied / failed` 抛出即可映射。
 - 未注入 `ShareProvider` 时两个方法一律回 `32010`，不会造假成功。
+- 整包 `postMessage` 超过约 12 MiB 时不做完整 JSON 解析；若前 4 KiB 能 peel 出 `network` + 提供者 UUID `nonce`（不用 numeric `id`，否则 JS `requestQueue` 无法 settle），回 `-32600`（`Request payload too large`）。
+- 宿主 `ShareProvider` 调用有约 **125 s** 超时，超时回 `32013` 并释放单飞锁。
 
 ## 3. Provider JS 注入
 

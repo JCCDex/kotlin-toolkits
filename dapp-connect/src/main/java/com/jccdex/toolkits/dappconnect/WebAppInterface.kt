@@ -10,6 +10,7 @@ import com.jccdex.toolkits.core.text.notBlankOrNull
 import com.jccdex.toolkits.dappconnect.middleware.IEthMiddleware
 import com.jccdex.toolkits.dappconnect.middleware.ISwtcMiddleware
 import com.jccdex.toolkits.dappconnect.model.DAppMethod
+import com.jccdex.toolkits.dappconnect.model.PostMessagePeek
 import com.jccdex.toolkits.dappconnect.model.ShareChannel
 import com.jccdex.toolkits.dappconnect.model.ShareErrorCodes
 import com.jccdex.toolkits.dappconnect.model.ShareException
@@ -26,7 +27,9 @@ import com.jccdex.toolkits.dappconnect.provider.ShareProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -96,6 +99,13 @@ open class WebAppInterface(
 
         /** Upper bound on postMessage JSON length before JSONObject allocation (covers 8 MiB share base64 + JSON envelope). */
         private const val MAX_POST_MESSAGE_CHARS = 12 * 1024 * 1024
+
+        /**
+         * Host share/save call budget (aligned with DApp 120s + iOS provider 125s).
+         * Overridable in unit tests so a hung [ShareProvider] can be asserted without waiting minutes.
+         */
+        @Volatile
+        var shareProviderTimeoutMs: Long = 125_000L
     }
 
     private var dappOrigin: String = ""
@@ -177,6 +187,17 @@ open class WebAppInterface(
     open fun postMessage(json: String) {
         if (json.length > MAX_POST_MESSAGE_CHARS) {
             Log.w(TAG, "postMessage rejected: payload too large (${json.length} chars)")
+            // Best-effort: peel network/nonce from a short prefix so the DApp fails fast
+            // instead of hanging until its request timeout (C-03).
+            val ids = PostMessagePeek.peekIds(json)
+            if (ids != null) {
+                sendErrorResponseWithCode(
+                    ids.network,
+                    ids.nonce,
+                    ErrorCodes.INVALID_REQUEST,
+                    "Request payload too large"
+                )
+            }
             return
         }
         val origin = getOrigin()
@@ -1265,7 +1286,7 @@ open class WebAppInterface(
             ShareChannel.fromWire(params.stringOrNull("channel"))
                 ?: throw ShareException.invalidParams("Unsupported share channel")
         val image = ShareImagePayload.decode(params.stringOrNull("image").orEmpty())
-        val title = ShareTitle.normalize(params.stringOrNull("title"))
+        val title = readShareTitle(params)
         requireShareProvider().shareImage(channel, image, title, getOrigin())
     }
 
@@ -1295,8 +1316,15 @@ open class WebAppInterface(
         }
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                block()
+                withTimeout(shareProviderTimeoutMs) { block() }
                 sendSuccessResponse(network, nonce, JSONObject().put("ok", true))
+            } catch (_: TimeoutCancellationException) {
+                sendErrorResponseWithCode(
+                    network,
+                    nonce,
+                    ShareErrorCodes.FAILED,
+                    "Share or save timed out"
+                )
             } catch (e: Throwable) {
                 dispatchRpcFailure(network, nonce, e, failureMessage, logTag)
             } finally {
@@ -1307,6 +1335,16 @@ open class WebAppInterface(
 
     /** Strict string read: JSONObject.optString would coerce numbers / booleans into strings. */
     private fun JSONObject.stringOrNull(key: String): String? = opt(key) as? String
+
+    /**
+     * Optional `title`: absent/JSON null → null; must be a JSON string when present (no coercion).
+     */
+    private fun readShareTitle(params: JSONObject): String? {
+        if (!params.has("title") || params.isNull("title")) return null
+        val raw = params.opt("title")
+        if (raw !is String) throw ShareException.invalidParams("title must be a string")
+        return ShareTitle.normalize(raw)
+    }
 
     private fun requireShareProvider(): ShareProvider =
         shareProvider

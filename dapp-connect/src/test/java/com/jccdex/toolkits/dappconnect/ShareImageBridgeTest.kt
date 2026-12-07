@@ -4,6 +4,7 @@ import com.jccdex.toolkits.core.rpc.ErrorCodes
 import com.jccdex.toolkits.dappconnect.middleware.IEthMiddleware
 import com.jccdex.toolkits.dappconnect.middleware.ISwtcMiddleware
 import com.jccdex.toolkits.dappconnect.model.DAppMethod
+import com.jccdex.toolkits.dappconnect.model.PostMessagePeek
 import com.jccdex.toolkits.dappconnect.model.ShareChannel
 import com.jccdex.toolkits.dappconnect.model.ShareErrorCodes
 import com.jccdex.toolkits.dappconnect.model.ShareException
@@ -26,9 +27,66 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 
-private val PNG_BYTES = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01)
+/** Minimal PNG whose IHDR reports [width]×[height] (no full IDAT needed for ShareImagePayload). */
+private fun pngWithSize(
+    width: Int,
+    height: Int
+): ByteArray {
+    val b = ByteArray(24)
+    b[0] = 0x89.toByte()
+    b[1] = 0x50
+    b[2] = 0x4E
+    b[3] = 0x47
+    b[4] = 0x0D
+    b[5] = 0x0A
+    b[6] = 0x1A
+    b[7] = 0x0A
+    b[11] = 13 // IHDR data length
+    b[12] = 'I'.code.toByte()
+    b[13] = 'H'.code.toByte()
+    b[14] = 'D'.code.toByte()
+    b[15] = 'R'.code.toByte()
+
+    fun putBe(
+        off: Int,
+        v: Int
+    ) {
+        b[off] = (v ushr 24).toByte()
+        b[off + 1] = (v ushr 16).toByte()
+        b[off + 2] = (v ushr 8).toByte()
+        b[off + 3] = v.toByte()
+    }
+    putBe(16, width)
+    putBe(20, height)
+    return b
+}
+
+/** Minimal JPEG SOF0 whose frame size is [width]×[height] (segLen = 8). */
+private fun jpegWithSize(
+    width: Int,
+    height: Int
+): ByteArray {
+    // FF D8 SOI, FF C0 SOF0, length=8, precision, height, width
+    return byteArrayOf(
+        0xFF.toByte(),
+        0xD8.toByte(),
+        0xFF.toByte(),
+        0xC0.toByte(),
+        0x00,
+        0x08,
+        0x08,
+        (height ushr 8).toByte(),
+        height.toByte(),
+        (width ushr 8).toByte(),
+        width.toByte()
+    )
+}
+
+private val PNG_BYTES = pngWithSize(1, 1)
 private val PNG_BASE64: String = Base64.getEncoder().encodeToString(PNG_BYTES)
+private val JPEG_BYTES = jpegWithSize(1, 1)
 
 class ShareImagePayloadTest {
     @Test
@@ -39,8 +97,7 @@ class ShareImagePayloadTest {
 
     @Test
     fun decode_acceptsJpeg() {
-        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00)
-        assertContentEquals(jpeg, ShareImagePayload.decode(Base64.getEncoder().encodeToString(jpeg)))
+        assertContentEquals(JPEG_BYTES, ShareImagePayload.decode(Base64.getEncoder().encodeToString(JPEG_BYTES)))
     }
 
     @Test
@@ -56,6 +113,21 @@ class ShareImagePayloadTest {
     fun decode_acceptsWrappedBase64() {
         val wrapped = PNG_BASE64.chunked(4).joinToString("\r\n")
         assertContentEquals(PNG_BYTES, ShareImagePayload.decode(wrapped))
+    }
+
+    @Test
+    fun decode_rejectsUnpaddedBase64() {
+        // Same vector as Swift: 10 decoded bytes → base64 that needs `=` padding.
+        val ten = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01)
+        val padded = Base64.getEncoder().encodeToString(ten)
+        val unpadded = padded.trimEnd('=')
+        assert(unpadded.length % 4 != 0)
+        val e = assertFailsWith<ShareException> { ShareImagePayload.decode(unpadded) }
+        assertEquals(ErrorCodes.INVALID_PARAMS, e.errorCode)
+        assertEquals("Image is not valid base64", e.message)
+        // Padded form of the same alphabet still fails later (no IHDR) — padding gate alone passes.
+        val e2 = assertFailsWith<ShareException> { ShareImagePayload.decode(padded) }
+        assertEquals(ErrorCodes.INVALID_PARAMS, e2.errorCode)
     }
 
     @Test
@@ -92,6 +164,81 @@ class ShareImagePayloadTest {
             }
         val e = assertFailsWith<ShareException> { ShareImagePayload.decode(Base64.getEncoder().encodeToString(big)) }
         assertEquals(ErrorCodes.INVALID_PARAMS, e.errorCode)
+        assertEquals("Image too large", e.message)
+    }
+
+    @Test
+    fun decode_rejectsOversizedSideFromHeader() {
+        val side = pngWithSize(ShareImagePayload.MAX_IMAGE_SIDE_PX + 1, 1)
+        val e = assertFailsWith<ShareException> { ShareImagePayload.decode(Base64.getEncoder().encodeToString(side)) }
+        assertEquals(ErrorCodes.INVALID_PARAMS, e.errorCode)
+        assertEquals("Image side exceeds ${ShareImagePayload.MAX_IMAGE_SIDE_PX} px", e.message)
+
+        val jpegSide = jpegWithSize(1, ShareImagePayload.MAX_IMAGE_SIDE_PX + 1)
+        val e2 =
+            assertFailsWith<ShareException> {
+                ShareImagePayload.decode(Base64.getEncoder().encodeToString(jpegSide))
+            }
+        assertEquals(ErrorCodes.INVALID_PARAMS, e2.errorCode)
+    }
+
+    @Test
+    fun decode_rejectsOversizedPixelCountFromHeader() {
+        // 8192 × 8192 = 67_108_864 > 32M, but each side is still within the side cap.
+        val huge = pngWithSize(8192, 8192)
+        val e = assertFailsWith<ShareException> { ShareImagePayload.decode(Base64.getEncoder().encodeToString(huge)) }
+        assertEquals(ErrorCodes.INVALID_PARAMS, e.errorCode)
+        assertEquals("Image exceeds ${ShareImagePayload.MAX_IMAGE_PIXELS} pixels", e.message)
+    }
+
+    @Test
+    fun decode_acceptsExactSideAndPixelBudgetBoundaries() {
+        // 8192×4096 == MAX_IMAGE_PIXELS (32<<20); side exact 8192; one pixel over rejects.
+        val exactPixels = pngWithSize(8192, 4096)
+        assertContentEquals(
+            exactPixels,
+            ShareImagePayload.decode(Base64.getEncoder().encodeToString(exactPixels))
+        )
+        val exactSide = pngWithSize(8192, 1)
+        assertContentEquals(exactSide, ShareImagePayload.decode(Base64.getEncoder().encodeToString(exactSide)))
+        val over =
+            assertFailsWith<ShareException> {
+                ShareImagePayload.decode(Base64.getEncoder().encodeToString(pngWithSize(8192, 4097)))
+            }
+        assertEquals(ErrorCodes.INVALID_PARAMS, over.errorCode)
+        assertEquals("Image exceeds ${ShareImagePayload.MAX_IMAGE_PIXELS} pixels", over.message)
+    }
+
+    @Test
+    fun decode_readsMinimalJpegSofAndRejectsShortSegLen() {
+        val ok = jpegWithSize(2, 3)
+        assertEquals(2 to 3, ShareImagePayload.readDimensions(ok))
+        assertContentEquals(ok, ShareImagePayload.decode(Base64.getEncoder().encodeToString(ok)))
+        // segLen=2 → not a valid SOF payload; must not invent dims from trailing bytes.
+        val shortSof =
+            byteArrayOf(
+                0xFF.toByte(),
+                0xD8.toByte(),
+                0xFF.toByte(),
+                0xC0.toByte(),
+                0x00,
+                0x02,
+                0x08,
+                0x00,
+                0x01,
+                0x00,
+                0x01
+            )
+        assertEquals(null, ShareImagePayload.readDimensions(shortSof))
+    }
+
+    @Test
+    fun decode_rejectsUnicodeWhitespaceEdges() {
+        val e =
+            assertFailsWith<ShareException> {
+                ShareImagePayload.decode("\u2003$PNG_BASE64")
+            }
+        assertEquals(ErrorCodes.INVALID_PARAMS, e.errorCode)
     }
 
     @Test
@@ -113,6 +260,15 @@ class ShareImagePayloadTest {
         assertEquals(null, ShareChannel.fromWire("moments"))
         assertEquals(null, ShareChannel.fromWire("qzone"))
         assertEquals(null, ShareChannel.fromWire("album"))
+    }
+
+    @Test
+    fun postMessagePeek_requiresNetworkAndNonceNotId() {
+        val withNonce = """{"name":"x","network":"swtc","nonce":"n-1","pad":"${"a".repeat(5000)}"}"""
+        assertEquals(PostMessagePeek.Ids("swtc", "n-1"), PostMessagePeek.peekIds(withNonce))
+        // `id` alone must not settle provider requestQueue (keyed on UUID nonce).
+        assertNull(PostMessagePeek.peekIds("""{"network":"eth","id":"7","pad":"${"b".repeat(5000)}"}"""))
+        assertNull(PostMessagePeek.peekIds("""{"name":"x","pad":"y"}"""))
     }
 }
 
@@ -223,9 +379,33 @@ class ShareImageBridgeTest {
             request("ccdao_saveImage", JSONArray().put(JSONObject().put("image", 12345)))
         )
         awaitIo()
-        assertEquals(List(2) { ErrorCodes.INVALID_PARAMS }, captured.errors.map { it.first })
+        iface.postMessage(
+            request(
+                "ccdao_shareImage",
+                JSONArray().put(JSONObject().put("channel", "wechat").put("image", PNG_BASE64).put("title", 42))
+            )
+        )
+        awaitIo()
+        assertEquals(List(3) { ErrorCodes.INVALID_PARAMS }, captured.errors.map { it.first })
         coVerify(exactly = 0) { provider.shareImage(any(), any(), any(), any()) }
         coVerify(exactly = 0) { provider.saveImage(any(), any()) }
+    }
+
+    @Test
+    fun shareImage_providerTimeoutMapsToFailed() {
+        val previous = WebAppInterface.shareProviderTimeoutMs
+        WebAppInterface.shareProviderTimeoutMs = 80L
+        try {
+            val provider = mockk<ShareProvider>()
+            val (iface, captured) = newInterface(provider)
+            coEvery { provider.shareImage(any(), any(), any(), any()) } coAnswers { delay(1_000) }
+            iface.postMessage(shareRequest("wechat"))
+            runBlocking { delay(400) }
+            assertEquals(listOf(ShareErrorCodes.FAILED to "Share or save timed out"), captured.errors)
+            assertEquals(0, captured.successes.size)
+        } finally {
+            WebAppInterface.shareProviderTimeoutMs = previous
+        }
     }
 
     @Test
@@ -248,6 +428,17 @@ class ShareImageBridgeTest {
                 it.first
             }
         )
+        coVerify(exactly = 0) { provider.shareImage(any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun shareImage_rejectsOversizedDimensionsBeforeProvider() {
+        val provider = mockk<ShareProvider>(relaxed = true)
+        val (iface, captured) = newInterface(provider)
+        val huge = Base64.getEncoder().encodeToString(pngWithSize(8193, 1))
+        iface.postMessage(shareRequest("wechat", image = huge))
+        awaitIo()
+        assertEquals(ErrorCodes.INVALID_PARAMS, captured.errors.single().first)
         coVerify(exactly = 0) { provider.shareImage(any(), any(), any(), any()) }
     }
 
@@ -305,5 +496,17 @@ class ShareImageBridgeTest {
         iface.postMessage(request("ccdao_saveImage", JSONArray().put(JSONObject().put("image", PNG_BASE64))))
         awaitIo()
         assertEquals(ShareErrorCodes.PERMISSION_DENIED, captured.errors.single().first)
+    }
+
+    @Test
+    fun postMessage_oversizedEnvelope_bestEffortRejectWithNonce() {
+        val (iface, captured) = newInterface(null)
+        val pad = "a".repeat(13 * 1024 * 1024)
+        val oversized =
+            "{\"name\":\"ccdao_saveImage\",\"network\":\"swtc\",\"id\":\"big-1\",\"nonce\":\"n-big\",\"pad\":\"$pad\"}"
+        iface.postMessage(oversized)
+        awaitIo()
+        assertEquals(listOf(ErrorCodes.INVALID_REQUEST to "Request payload too large"), captured.errors)
+        assertEquals(0, captured.successes.size)
     }
 }

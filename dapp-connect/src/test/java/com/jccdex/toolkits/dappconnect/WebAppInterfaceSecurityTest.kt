@@ -250,12 +250,37 @@ class WebAppInterfaceSecurityTest {
     }
 
     @Test
-    fun postMessage_oversizedPayload_droppedWithoutParsingError() {
+    fun postMessage_oversizedPayload_bestEffortRejectWithoutFullParse() {
+        val swtc = mockk<ISwtcMiddleware>(relaxed = true)
+        val (iface, errors) = interfaceWithErrorCapture(swtc = swtc)
+        val pad = "a".repeat(13 * 1024 * 1024)
+        // Provider requestQueue is keyed on UUID `nonce` (not numeric `id`).
+        val oversized =
+            "{" +
+                "\"name\":\"swtc_requestAccounts\"," +
+                "\"network\":\"swtc\"," +
+                "\"id\":\"7\"," +
+                "\"nonce\":\"n-oversized\"," +
+                "\"pad\":\"$pad\"" +
+                "}"
+        iface.postMessage(oversized)
+        awaitIoHandler()
+        assertEquals(listOf(ErrorCodes.INVALID_REQUEST to "Request payload too large"), errors)
+        coVerify(exactly = 0) { swtc.requestAccounts(any()) }
+    }
+
+    @Test
+    fun postMessage_oversizedPayload_idOnlyDoesNotEmitReject() {
         val swtc = mockk<ISwtcMiddleware>(relaxed = true)
         val (iface, errors) = interfaceWithErrorCapture(swtc = swtc)
         val pad = "a".repeat(13 * 1024 * 1024)
         val oversized =
-            "{\"name\":\"swtc_requestAccounts\",\"network\":\"swtc\",\"id\":\"7\",\"pad\":\"$pad\"}"
+            "{" +
+                "\"name\":\"swtc_requestAccounts\"," +
+                "\"network\":\"swtc\"," +
+                "\"id\":\"7\"," +
+                "\"pad\":\"$pad\"" +
+                "}"
         iface.postMessage(oversized)
         awaitIoHandler()
         assertTrue(errors.isEmpty())
